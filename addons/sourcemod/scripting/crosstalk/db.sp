@@ -7,6 +7,7 @@
 	           server_id TEXT, server_name TEXT, player_name TEXT, steam_id TEXT,
 	           msg_type INTEGER, content TEXT, created_at INTEGER)
 	  server_state(server_id TEXT PRIMARY KEY, last_message_id INTEGER)
+	  player_preferences(steam_id TEXT PRIMARY KEY, cr_enabled INTEGER)
 
 	跨服共享关键：
 	  - 所有服务器必须指向同一个 sq3 文件（默认共享同一 data/ 目录时零配置）
@@ -96,6 +97,11 @@ static void CT_BuildDbUriCandidates(const char[] dbPath, char candidates[][PLATF
 		}
 	}
 
+	// 传入包含文件名的完整路径，确保循环也创建最后一级父目录。
+	char smRel[PLATFORM_MAX_PATH];
+	BuildPath(Path_SM, smRel, sizeof(smRel), "%s", rel);
+	CT_EnsureDbDir(smRel);
+
 	// 候选 a：CWD=游戏根（如 /home/x/serverfiles，含 csgo/ 子目录）
 	if (gameDir[0] != '\0' && count < maxCandidates)
 	{
@@ -111,8 +117,6 @@ static void CT_BuildDbUriCandidates(const char[] dbPath, char candidates[][PLATF
 	// 候选 c：SM 原生相对串（BuildPath 输出，CWD 与 SM 基准一致时可用）
 	if (count < maxCandidates)
 	{
-		char smRel[PLATFORM_MAX_PATH];
-		BuildPath(Path_SM, smRel, sizeof(smRel), "%s", rel);
 		Format(candidates[count], PLATFORM_MAX_PATH, "file:%s", smRel);
 		count++;
 	}
@@ -123,24 +127,24 @@ static void CT_BuildDbUriCandidates(const char[] dbPath, char candidates[][PLATF
 // 需要时手动 chmod 或在启动脚本里设 umask 022）。
 // 权限注意：SourcePawn 无 0755 八进制字面量，直接写 0755 会按十进制 755
 // （= 0o1363，即 d-wxrw---t）落盘。目标 0o755 必须写十进制 493。
-static void CT_EnsureDbDir(const char[] relUnderSm)
+static void CT_EnsureDbDir(const char[] filePath)
 {
 	char partial[PLATFORM_MAX_PATH];
-	int len = strlen(relUnderSm);
+	int len = strlen(filePath);
 	for (int i = 1; i < len; i++)
 	{
-		if (relUnderSm[i] != '/')
+		if (filePath[i] != '/')
 		{
 			continue;
 		}
-		strcopy(partial, i + 1, relUnderSm);
+		strcopy(partial, i + 1, filePath);
 		if (!DirExists(partial) && !CreateDirectory(partial, 493))
 		{
 			LogError("[CrossTalk] Could not create directory: %s", partial);
 			return;
 		}
 	}
-	CT_LogDebug("DB dir ensured: %s", relUnderSm);
+	CT_LogDebug("DB dir ensured: %s", filePath);
 }
 
 // =====[ PUBLIC ]=====
@@ -159,10 +163,6 @@ void CT_DB_Init()
 		gCV_DbPath.GetString(dbPath, sizeof(dbPath));
 	}
 	TrimString(dbPath);
-
-	// 目录自建：SM 原生相对基准=mod 目录，实测落位正确。无论最终哪个
-	// URI 候选连通，目录都已在真实位置备好。
-	CT_EnsureDbDir("data/crosstalk");
 
 	// 用户显式配置绝对 file:/ URI → 直接透传（不做候选探测）
 	if (strncmp(dbPath, "file:/", 6) == 0)
@@ -243,26 +243,28 @@ void CT_DB_EnsureSchema()
 		return;
 	}
 
-	char query[1024];
-	Format(query, sizeof(query),
-		"CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT NOT NULL, server_name TEXT NOT NULL, player_name TEXT NOT NULL, steam_id TEXT NOT NULL, msg_type INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL, created_at INTEGER NOT NULL)");
-	SQL_TQuery(gH_DB, CT_DB_Callback_Schema, query);
-
-	Format(query, sizeof(query),
-		"CREATE TABLE IF NOT EXISTS server_state (server_id TEXT PRIMARY KEY, last_message_id INTEGER NOT NULL DEFAULT 0)");
-	SQL_TQuery(gH_DB, CT_DB_Callback_Schema, query);
+	// 三张表都存在后才允许玩家加载偏好或开始轮询。
+	Transaction schema = new Transaction();
+	schema.AddQuery("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT NOT NULL, server_name TEXT NOT NULL, player_name TEXT NOT NULL, steam_id TEXT NOT NULL, msg_type INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL, created_at INTEGER NOT NULL)");
+	schema.AddQuery("CREATE TABLE IF NOT EXISTS server_state (server_id TEXT PRIMARY KEY, last_message_id INTEGER NOT NULL DEFAULT 0)");
+	schema.AddQuery("CREATE TABLE IF NOT EXISTS player_preferences (steam_id TEXT PRIMARY KEY, cr_enabled INTEGER NOT NULL)");
+	gH_DB.Execute(schema, CT_DB_Callback_Schema, CT_DB_Callback_SchemaFailed);
 }
 
-public void CT_DB_Callback_Schema(Database db, DBResultSet results, const char[] error, any data)
+public void CT_DB_Callback_SchemaFailed(Database db, any data, int count, const char[] error, int index, any[] queryData)
 {
-	if (error[0] != '\0')
-	{
-		LogError("[CrossTalk] Schema error: %s", error);
-		return;
-	}
+	LogError("[CrossTalk] Schema error: %s", error);
+}
+
+public void CT_DB_Callback_Schema(Database db, any data, int count, DBResultSet[] results, any[] queryData)
+{
 	gB_DBReady = true;
 	CT_DB_LoadLastRead();
-	CT_LogDebug("DB ready, last_read=%d", gI_LastReadId);
+	// 兼容插件热加载，以及在建表完成前就已入服的玩家。
+	for (int client = 1; client <= MaxClients; client++)
+	{
+		CT_TryLoadPreference(client);
+	}
 }
 
 // hostname / server_id 在 configs executed 后可能变化：重载已读位置

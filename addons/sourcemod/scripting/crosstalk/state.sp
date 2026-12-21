@@ -1,14 +1,23 @@
 /*
 	CrossTalk - State
 	定时器：轮询共享 DB 新消息、定时清理过期消息；
-	玩家 !cr 开关状态（Cookie 持久化，跨服务器生效）；
+	玩家 !cr 开关状态（共享 SQLite 持久化）；
 	渲染分派：新消息按类型分发给 chat.sp / hud.sp。
 */
 
 // =====[ STATE ]=====
 
-bool gB_CrEnabledCache[MAXPLAYERS + 1]; // 玩家 !cr 发送开关缓存（默认开）
-bool gB_CookiesCached[MAXPLAYERS + 1];
+enum PreferenceState
+{
+	Preference_Pending,
+	Preference_Loading,
+	Preference_Ready,
+	Preference_Saving
+}
+
+PreferenceState g_PreferenceState[MAXPLAYERS + 1];
+bool gB_CrEnabledCache[MAXPLAYERS + 1];
+char gC_PlayerSteamId[MAXPLAYERS + 1][32];
 
 // =====[ PUBLIC ]=====
 
@@ -29,46 +38,122 @@ void CT_State_Init()
 
 void CT_State_OnClientConnected(int client)
 {
-	gB_CrEnabledCache[client] = true;
+	g_PreferenceState[client] = Preference_Pending;
+	gB_CrEnabledCache[client] = false;
+	gC_PlayerSteamId[client][0] = '\0';
 }
 
-void CT_State_OnClientCookiesCached(int client)
+// 入服、身份验证、旧 Cookie 和共享库就绪的顺序不固定，每次连接只加载一次。
+void CT_TryLoadPreference(int client)
 {
+	if (!gB_DBReady || !CT_IsValidClient(client) || g_PreferenceState[client] != Preference_Pending
+		|| !AreClientCookiesCached(client) || !GetClientAuthId(client, AuthId_SteamID64, gC_PlayerSteamId[client], sizeof(gC_PlayerSteamId[])))
+	{
+		return;
+	}
+
+	g_PreferenceState[client] = Preference_Loading;
+	char query[192];
+	gH_DB.Format(query, sizeof(query), "SELECT cr_enabled FROM player_preferences WHERE steam_id = '%s'", gC_PlayerSteamId[client]);
+	SQL_TQuery(gH_DB, CT_OnPreferenceLoaded, query, GetClientSerial(client));
+}
+
+public void CT_OnPreferenceLoaded(Database db, DBResultSet results, const char[] error, any serial)
+{
+	int client = GetClientFromSerial(serial);
 	if (!CT_IsValidClient(client))
 	{
 		return;
 	}
-	char value[4];
-	GetClientCookie(client, gH_CrossTalkCookie, value, sizeof(value));
-	if (value[0] == '\0')
+	if (results == null || error[0] != '\0')
 	{
-		// 首次连接：默认开启
-		gB_CrEnabledCache[client] = true;
+		LogError("[CrossTalk] Load preference failed: %s", error);
+		g_PreferenceState[client] = Preference_Pending;
+		PrintToChat(client, "跨服聊天设置读取失败，暂时仅在本服发送。使用!cr重试");
+		return;
+	}
+
+	g_PreferenceState[client] = Preference_Ready;
+	if (results.FetchRow())
+	{
+		gB_CrEnabledCache[client] = results.FetchInt(0) != 0;
 	}
 	else
 	{
-		gB_CrEnabledCache[client] = value[0] == '1';
+		// 新玩家默认开启。旧版已关闭的玩家只迁移一次，不覆盖其他服的新选择。
+		char value[4];
+		GetClientCookie(client, gH_CrossTalkCookie, value, sizeof(value));
+		gB_CrEnabledCache[client] = value[0] != '0';
+		if (!gB_CrEnabledCache[client])
+		{
+			char query[192];
+			gH_DB.Format(query, sizeof(query), "INSERT OR IGNORE INTO player_preferences (steam_id, cr_enabled) VALUES ('%s', 0)", gC_PlayerSteamId[client]);
+			SQL_TQuery(gH_DB, CT_DB_Callback_Insert, query);
+		}
 	}
-	gB_CookiesCached[client] = true;
+
+	if (!CT_IsEnabled())
+	{
+		return;
+	}
+	if (gB_CrEnabledCache[client])
+	{
+		PrintToChat(client, "您已开始跨服聊天使用!cr关闭或打开跨服聊天");
+	}
+	else
+	{
+		PrintToChat(client, "当前跨服聊天关闭使用!cr打开该功能");
+	}
 }
 
-// 玩家是否开启跨服发送（默认开）
+// 加载或保存期间只在本服发送，避免关闭状态尚未读出时误转发。
 bool CT_PlayerCrEnabled(int client)
 {
-	if (client < 1 || client > MaxClients)
-	{
-		return true;
-	}
-	return gB_CrEnabledCache[client];
+	return g_PreferenceState[client] == Preference_Ready && gB_CrEnabledCache[client];
 }
 
-// 切换 !cr 状态（Cookie 持久化）
-void CT_SetPlayerCrEnabled(int client, bool enabled)
+void CT_TogglePlayerCr(int client)
 {
-	gB_CrEnabledCache[client] = enabled;
-	char value[2];
-	Format(value, sizeof(value), "%d", enabled ? 1 : 0);
-	SetClientCookie(client, gH_CrossTalkCookie, value);
+	if (g_PreferenceState[client] != Preference_Ready)
+	{
+		CT_TryLoadPreference(client);
+		PrintToChat(client, "跨服聊天设置尚未就绪，请稍后再试。");
+		return;
+	}
+
+	g_PreferenceState[client] = Preference_Saving;
+	gB_CrEnabledCache[client] = !gB_CrEnabledCache[client];
+	char query[192];
+	gH_DB.Format(query, sizeof(query), "INSERT OR REPLACE INTO player_preferences (steam_id, cr_enabled) VALUES ('%s', %d)",
+		gC_PlayerSteamId[client], gB_CrEnabledCache[client] ? 1 : 0);
+	SQL_TQuery(gH_DB, CT_OnPreferenceSaved, query, GetClientSerial(client));
+}
+
+public void CT_OnPreferenceSaved(Database db, DBResultSet results, const char[] error, any serial)
+{
+	if (error[0] != '\0')
+	{
+		LogError("[CrossTalk] Save preference failed: %s", error);
+	}
+	int client = GetClientFromSerial(serial);
+	if (!CT_IsValidClient(client))
+	{
+		return;
+	}
+
+	g_PreferenceState[client] = Preference_Ready;
+	if (error[0] != '\0')
+	{
+		PrintToChat(client, "跨服聊天设置保存失败，本次更改仅在当前连接生效。");
+	}
+	if (gB_CrEnabledCache[client])
+	{
+		PrintToChat(client, "\x01[\x04CrossTalk\x01] \x03跨服聊天已开启: 你的消息将显示在所有服务器。");
+	}
+	else
+	{
+		PrintToChat(client, "\x01[\x04CrossTalk\x01] \x03跨服聊天已关闭: 你的消息将只保留在本服。");
+	}
 }
 
 // =====[ TIMERS ]=====

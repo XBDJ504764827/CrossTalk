@@ -16,7 +16,7 @@
 	        → 渲染到本服聊天栏（[hostname]玩家名:消息）
 
 	【功能】
-	    !cr      每个玩家独立开关"发送"跨服聊天（Cookie 持久化）
+	    !cr      每个玩家独立开关"发送"跨服聊天（共享 SQLite 持久化）
 	             关闭后：自己发的消息只留在本服；仍可接收其他服的跨服聊天
 	             管理喊话（!crall）永远可见，不可被屏蔽
 	    !crall   管理员（默认 ADMFLAG_CHAT）跨服喊话：
@@ -66,21 +66,21 @@ public void OnPluginStart()
 {
 	CT_CreateConVars();
 	CT_InitHelpers();
-	CT_DB_Init();
 	CT_State_Init();
 	CT_Chat_Init();
 	CT_HUD_Init();
 	CT_Commands_Init();
 }
 
-public void OnMapStart()
-{
-}
-
 public void OnConfigsExecuted()
 {
 	CT_RefreshServerName();
-	// hostname 在 config 阶段才最终确定：刷新 server_id 并重载 last_read
+	// 等配置生效后再连接，确保消息与玩家偏好使用指定的共享文件。
+	if (gH_DB == null)
+	{
+		CT_DB_Init();
+		return;
+	}
 	CT_DB_RefreshServerIdentity();
 }
 
@@ -96,12 +96,12 @@ public void OnClientConnected(int client)
 	CT_State_OnClientConnected(client);
 }
 
-public void OnClientDisconnect(int client)
+public void OnClientPostAdminCheck(int client)
 {
-	// 玩家离开时无需特殊处理（Cookie 持久化）
+	CT_TryLoadPreference(client);
 }
 
 public void OnClientCookiesCached(int client)
 {
-	CT_State_OnClientCookiesCached(client);
+	CT_TryLoadPreference(client);
 }
