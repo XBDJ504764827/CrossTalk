@@ -29,7 +29,7 @@
 | 功能 | 说明 |
 |---|---|
 | 跨服聊天 | `say`（公共聊天）默认跨服显示；`say_team` 不转发（后续 ConVar 扩展） |
-| `!cr` | 玩家开关"发送"跨服聊天（Cookie 持久化），关→禁发不禁收 |
+| `!cr` | 玩家开关"发送"跨服聊天（按 SteamID64 保存到共享 SQLite），关→禁发不禁收，入服时提示当前状态 |
 | `!crall` | 管理员喊话：所有服 HUD 弹屏 + 聊天框同步显示，不可被 `!cr` 屏蔽 |
 | 消息清理 | TTL 7 天，每 300s 清理一次 |
 
@@ -55,7 +55,7 @@ CrossTalk/
 │   ├── scripting/
 │   │   ├── crosstalk.sp             # 唯一入口：myinfo / 事件集中转发 / include 全部模块
 │   │   ├── crosstalk/               # 模块目录
-│   │   │   ├── convars.sp           # ConVar 创建 + Cookie + 服务器名/ID
+│   │   │   ├── convars.sp           # ConVar 创建 + 旧版 Cookie + 服务器名/ID
 │   │   │   ├── helpers.sp           # 客户端校验 + 消息净化 + 色码 + 权限
 │   │   │   ├── db.sp                # SQLite 连接/建表/写/轮询/清理
 │   │   │   ├── state.sp             # 定时器（轮询/清理）+ 渲染分派 + !cr 状态
@@ -85,10 +85,11 @@ CrossTalk/
 
 入口 `crosstalk.sp` 只负责集中接收 SourceMod 事件并转发给各模块：
 
-- `OnPluginStart` → `CT_CreateConVars / CT_InitHelpers / CT_DB_Init / CT_State_Init / CT_Chat_Init / CT_HUD_Init / CT_Commands_Init`
-- `OnConfigsExecuted` → `CT_RefreshServerName`（hostname 动态刷新）
+- `OnPluginStart` → `CT_CreateConVars / CT_InitHelpers / CT_State_Init / CT_Chat_Init / CT_HUD_Init / CT_Commands_Init`
+- `OnConfigsExecuted` → `CT_RefreshServerName`（hostname 动态刷新），首次按配置连接共享库并建表
 - `OnClientSayCommand` → `CT_OnClientSay`（旁路监听）
-- `OnClientConnected` / `OnClientCookiesCached` → `CT_State_*`（!cr 状态）
+- `OnClientConnected` 重置个人状态。入服认证、Cookie 缓存和建表都完成后，`CT_TryLoadPreference` 按 SteamID64 读共享设置并向本人提示一次。
+- `!cr` 立即发起异步写入，完成后反馈状态。读写期间不转发该玩家的公共聊天。异步回调按连接序号识别玩家，避免断线后影响复用同一槽位的玩家。
 
 ---
 
@@ -155,6 +156,10 @@ CREATE TABLE IF NOT EXISTS server_state (
   server_id TEXT PRIMARY KEY,
   last_message_id INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS player_preferences (
+  steam_id TEXT PRIMARY KEY,
+  cr_enabled INTEGER NOT NULL  -- 0 关闭，1 开启。无记录时沿用旧版关闭设置或默认开启
+);
 ```
 
 ---
@@ -213,3 +218,4 @@ CREATE TABLE IF NOT EXISTS server_state (
 4. **GOKZ 兼容**：GOKZ 服上 gokz-chat 正常格式化本地聊天，CrossTalk 跨服消息正常
 5. **重启恢复**：服务器重启后从 DB 续读 `last_read`，不丢消息、不重复显示
 6. **命令隔离**：输入 `!cr` / `!abc` 等命令不跨服显示
+7. **换服保存**：A、B 服共享 CrossTalk 数据库，各用独立的 clientprefs。新玩家进 A 收到一次开启提示，`!cr` 关闭后进 B 收到一次关闭提示，公共聊天不转发。在 B 重新开启后回 A 仍为开启。其他玩家的设置不受影响。

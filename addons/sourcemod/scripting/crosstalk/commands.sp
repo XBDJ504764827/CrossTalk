@@ -1,6 +1,6 @@
 /*
 	CrossTalk - Commands
-	!cr      每个玩家独立开关"发送"跨服聊天（Cookie 持久化）
+	!cr      每个玩家独立开关"发送"跨服聊天（共享 SQLite 持久化）
 	         关闭后：自己发的消息只留在本服；仍可接收其他服的跨服聊天；
 	         !crall 喊话永远可见，不可被屏蔽。
 	!crall   管理员（默认 ADMFLAG_CHAT，cross_talk_announce_flag 可改）跨服喊话：
@@ -28,18 +28,7 @@ public Action CommandCr(int client, int args)
 		return Plugin_Handled;
 	}
 
-	bool enabled = !CT_PlayerCrEnabled(client);
-	CT_SetPlayerCrEnabled(client, enabled);
-
-	if (enabled)
-	{
-		PrintToChat(client, "\x01[\x04CrossTalk\x01] \x03跨服聊天已开启: 你的消息将显示在所有服务器。");
-	}
-	else
-	{
-		PrintToChat(client, "\x01[\x04CrossTalk\x01] \x03跨服聊天已关闭: 你的消息将只保留在本服。");
-	}
-
+	CT_TogglePlayerCr(client);
 	return Plugin_Handled;
 }
 

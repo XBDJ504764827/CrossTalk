@@ -29,7 +29,7 @@ ConVar gCV_Debug;
 
 // =====[ COOKIE ]=====
 
-Cookie gH_CrossTalkCookie; // !cr 开关（每个玩家独立，持久化）
+Cookie gH_CrossTalkCookie; // 仅用于迁移旧版 !cr 状态
 
 // =====[ GLOBAL STATE ]=====
 
@@ -85,7 +85,7 @@ void CT_CreateConVars()
 	gCV_Debug = CreateConVar("cross_talk_debug", "0",
 		"调试日志（1=详细）。", _, true, 0.0, true, 1.0);
 
-	// Cookie：!cr 开关，跨服务器生效（存客户端本地）
+	// 保留旧版 Cookie 名称，共享数据库没有记录时才读取。
 	gH_CrossTalkCookie = RegClientCookie("crosstalk_cr_enabled",
 		"CrossTalk: cross-server chat send enabled", CookieAccess_Protected);
 }
